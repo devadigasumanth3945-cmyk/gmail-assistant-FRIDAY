@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mail buddy</title>
+<style>
+  :root { color-scheme: light dark; --accent: #2456d6; --danger: #c22f3e; }
+  body { font: 16px/1.5 Verdana, sans-serif; max-width: 40rem; margin: auto; padding: 1rem; }
+  input, button { font: inherit; padding: .6rem; margin: .2rem 0; }
+  input { width: 100%; box-sizing: border-box; }
+  button { cursor: pointer; }
+  #mic { width: 100%; background: var(--accent); color: #fff; border: 0; border-radius: 2rem; padding: 1rem; }
+  #del { background: var(--danger); color: #fff; border: 0; }
+  li { margin-bottom: .5rem; }
+</style>
+</head>
+<body>
+<h1>Mail buddy</h1>
+<input id="url" placeholder="Apps Script web app URL">
+<input id="token" type="password" placeholder="App password">
+<button id="mic">Tap to talk</button>
+<button id="check">Check my mail</button>
+<button id="del" hidden></button>
+<p id="status" aria-live="polite"></p>
+<div id="list"></div>
+<script>
+const $ = id => document.getElementById(id);
+let emails = [], pending = [], history = [];
+['url', 'token'].forEach(k => {
+  try { $(k).value = localStorage.getItem(k) || ''; } catch (e) {}
+  $(k).onchange = () => { try { localStorage.setItem(k, $(k).value); } catch (e) {} };
+});
+
+const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const rec = Rec ? new Rec() : null;
+if (rec) {
+  rec.lang = 'en-IN';
+  rec.onresult = e => handle(e.results[0][0].transcript);
+  rec.onerror = e => $('status').textContent = 'Mic problem: ' + e.error + '. Tap to try again.';
+}
+function listen() {
+  if (!rec) return $('status').textContent = 'Voice input needs Chrome.';
+  speechSynthesis.cancel();
+  try { rec.start(); $('status').textContent = 'Listening…'; } catch (e) {}
+}
+function say(text, thenListen = true) {
+  $('status').textContent = text;
+  speechSynthesis.cancel();
+  const parts = text.match(/[^.!?]+[.!?]*/g) || [text];
+  parts.forEach((p, i) => {
+    const u = new SpeechSynthesisUtterance(p);
+    u.lang = 'en-IN';
+    if (thenListen && i === parts.length - 1) u.onend = listen;
+    speechSynthesis.speak(u);
+  });
+}
+async function api(data) {
+  $('status').textContent = 'Thinking…';
+  const res = await fetch($('url').value.trim(), {
+    method: 'POST', body: JSON.stringify({ ...data, token: $('token').value })
+  });
+  const out = await res.json();
+  if (out.error) throw new Error(out.error);
+  return out;
+}
+function render() {
+  $('list').replaceChildren();
+  [['important', 'Important'], ['other', 'Other'], ['delete', 'Suggested for deletion']].forEach(([cat, title]) => {
+    const h = document.createElement('h2'), ul = document.createElement('ul');
+    h.textContent = title;
+    emails.filter(m => m.category === cat).forEach(m => {
+      const li = document.createElement('li');
+      li.textContent = `#${m.n} ${m.from}: ${m.summary}` + (pending.includes(m.n) ? ' (will delete)' : '');
+      ul.append(li);
+    });
+    $('list').append(h, ul);
+  });
+  $('del').hidden = !pending.length;
+  $('del').textContent = `Delete ${pending.length} marked emails`;
+}
+async function check() {
+  try {
+    emails = (await api({ action: 'brief' })).emails;
+    pending = emails.filter(m => m.category === 'delete').map(m => m.n);
+    history = [];
+    render();
+    const spoken = ['important', 'other', 'delete'].map(cat => {
+      const group = emails.filter(m => m.category === cat);
+      const name = cat === 'delete' ? 'suggested for deletion' : cat;
+      return `${group.length} ${name}. ` + group.map(m => `Number ${m.n}. ${m.summary}`).join(' ');
+    }).join(' ');
+    say(spoken + (pending.length ? ' Say confirm delete, or tell me which ones to keep.' : ''));
+  } catch (e) { say(e.message, false); }
+}
+async function remove() {
+  if (!pending.length) return say('Nothing is marked for deletion.');
+  try {
+    const out = await api({ action: 'trash', numbers: pending });
+    emails = emails.filter(m => !pending.includes(m.n));
+    pending = [];
+    render();
+    say(`Moved ${out.count} emails to Trash.`);
+  } catch (e) { say(e.message, false); }
+}
+async function handle(text) {
+  const t = text.toLowerCase().replace(/[.!?,]/g, '').trim();
+  if (t === 'stop') return say('Okay.', false);
+  if (t === 'confirm delete') return remove();
+  if (/^(check|read|summari[sz]e) (my )?(e?mails?|inbox)$/.test(t)) return check();
+  try {
+    const out = await api({ action: 'chat', text, pending, history });
+    if (Array.isArray(out.pending)) {
+      pending = out.pending.filter(n => emails.some(m => m.n === n));
+      render();
+    }
+    history = [...history, { user: text, you: out.reply }].slice(-6);
+    say(out.reply);
+  } catch (e) { say(e.message, false); }
+}
+$('mic').onclick = listen;
+$('check').onclick = check;
+$('del').onclick = remove;
+</script>
+</body>
+</html>
